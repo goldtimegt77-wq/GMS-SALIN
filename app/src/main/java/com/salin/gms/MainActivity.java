@@ -1390,7 +1390,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // Periksa tanda tangan Google tiap aplikasi di ZIP (cukup APK utama).
+    // Periksa tanda tangan Google untuk Play Services dan Play Store di ZIP (cukup APK utama).
     // blokir = true (ZIP unduhan): paket inti (GSF, GMS, Play Store) yang bukan Google ditolak,
     //   paket lain hanya ditandai dan tidak dipilih otomatis.
     // blokir = false (ZIP milik sendiri): semua hanya diberi peringatan dan tidak dipilih otomatis.
@@ -1413,6 +1413,9 @@ public class MainActivity extends Activity {
                 Item it = m.get(key);
                 // aplikasi yang sudah ditolak (Android terlalu lama) tidak perlu diperiksa
                 if (it == null || !it.bisa || sudah.contains(key)) continue;
+                // hanya Play Services dan Play Store yang kunci Google-nya pasti diketahui;
+                // aplikasi lain memakai kunci berbeda, jadi tidak diperiksa (tidak ditandai palsu)
+                if (!it.pkg.equals("com.google.android.gms") && !it.pkg.equals("com.android.vending")) continue;
                 sudah.add(key);
                 try (OutputStream os = new FileOutputStream(tmp)) {
                     int n;
