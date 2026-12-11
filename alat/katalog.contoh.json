@@ -1,0 +1,15 @@
+{
+  "versi": 1,
+  "paket": [
+    {
+      "nama": "GMS 24.45.30 arm64-v8a, Android API 34",
+      "url": "https://github.com/USER/REPO/releases/download/v1/GMS_20261211_103000.zip",
+      "sha256": "ISI_DENGAN_SHA256_64_HURUF_HEX",
+      "ukuran": 150000000,
+      "abi": "arm64-v8a",
+      "sdk": 34,
+      "minSdk": 26,
+      "gmsKode": 244530000
+    }
+  ]
+}

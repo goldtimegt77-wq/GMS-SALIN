@@ -7,8 +7,19 @@ android {
         applicationId "com.salin.gms"
         minSdk 21
         targetSdk 34
-        versionCode 3
-        versionName "1.2"
+        versionCode 6
+        versionName "1.4.0"
+    }
+    // Keystore debug tetap (ada di repo) supaya tanda tangan APK sama di setiap build.
+    // Tanpa ini, tiap build di GitHub Actions memakai kunci acak dan APK baru
+    // tidak bisa memperbarui APK lama ("aplikasi tidak kompatibel / bentrok").
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
     }
     buildTypes {
         release { minifyEnabled false }
