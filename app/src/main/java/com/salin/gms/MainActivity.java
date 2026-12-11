@@ -5,16 +5,20 @@ import android.animation.ObjectAnimator;
 import android.animation.PropertyValuesHolder;
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ClipDrawable;
-import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
@@ -23,7 +27,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -32,6 +38,7 @@ import android.view.Window;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.BaseAdapter;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -39,6 +46,8 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -50,10 +59,15 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 public class MainActivity extends Activity {
@@ -61,6 +75,9 @@ public class MainActivity extends Activity {
     static final int C_P1 = 0xFF5B3DF5, C_P2 = 0xFF2F80ED, C_BG = 0xFFF4F6FB,
             C_TEXT = 0xFF1B1F3B, C_SUB = 0xFF6B7194, C_OK = 0xFF1FB57A,
             C_ERR = 0xFFE5484D, C_OFF = 0xFFE3E6F3;
+
+    static final String AKSI = "com.salin.gms.INSTALL_HASIL";
+    static final int REQ_ZIP = 77;
 
     // Paket inti GMS yang dipilih otomatis
     private static final Set<String> INTI = new HashSet<>(Arrays.asList(
@@ -80,11 +97,12 @@ public class MainActivity extends Activity {
     ));
 
     static class Item {
-        String pkg, label, versi;
+        String pkg, label, versi, prefix = "", note = "";
         PackageInfo info;
         Drawable icon;
-        long size;
-        int apk;
+        long size, versiKode;
+        int apk, minSdk;
+        boolean pilih, bisa = true;
     }
 
     static class Holder {
@@ -93,16 +111,48 @@ public class MainActivity extends Activity {
         TextView name, sub, meta, check;
     }
 
-    private final List<Item> items = new ArrayList<>();
-    private boolean[] checked = new boolean[0];
+    private final List<Item> localItems = new ArrayList<>();
+    private final List<Item> zipItems = new ArrayList<>();
+    private List<Item> items = localItems;
+    private boolean modeZip = false;
+    private Uri zipUri;
+    private String zipStatus = "";
+
     private ListView listView;
     private Adapter adapter;
-    private TextView chip, btnSalin, status, resTitle, resPath, badge, btnShare, btnOpen;
+    private TextView chip, btnSalin, status, resTitle, resPath, badge, btnShare, btnOpen,
+            tabSalin, tabPasang, pGanti, kosong;
     private ProgressBar pb;
     private View resultBox, panel, header;
     private ObjectAnimator pulse;
     private Uri shareUri;
     private boolean bekerja = false;
+
+    // status dari PackageInstaller
+    private volatile CountDownLatch latch;
+    private volatile int statusAkhir;
+    private volatile String pesanAkhir;
+    private volatile boolean resumed = true;
+
+    private final BroadcastReceiver penerima = new BroadcastReceiver() {
+        @Override
+        @SuppressWarnings("deprecation")
+        public void onReceive(Context c, Intent in) {
+            int st = in.getIntExtra(PackageInstaller.EXTRA_STATUS, -999);
+            if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                Intent konfirmasi = in.getParcelableExtra(Intent.EXTRA_INTENT);
+                if (konfirmasi != null) {
+                    konfirmasi.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try { startActivity(konfirmasi); } catch (Exception ignored) { }
+                }
+            } else {
+                statusAkhir = st;
+                pesanAkhir = in.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+                CountDownLatch l = latch;
+                if (l != null) l.countDown();
+            }
+        }
+    };
 
     // ---------- util ----------
     private int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
@@ -144,6 +194,38 @@ public class MainActivity extends Activity {
         return v;
     }
 
+    @SuppressWarnings("deprecation")
+    private static long kode(PackageInfo p) {
+        return Build.VERSION.SDK_INT >= 28 ? p.getLongVersionCode() : p.versionCode;
+    }
+
+    private static int minSdkOf(ApplicationInfo ai) {
+        return Build.VERSION.SDK_INT >= 24 ? ai.minSdkVersion : 0;
+    }
+
+    private static String grup(String n) {
+        int i = n.indexOf('/');
+        return i > 0 ? n.substring(0, i) : n;
+    }
+
+    private static boolean anggota(ZipEntry e, String key) {
+        return e != null && !e.isDirectory() && e.getName().endsWith(".apk") && grup(e.getName()).equals(key);
+    }
+
+    private static int prio(String p) {
+        switch (p) {
+            case "com.google.android.gsf.login": return 0;
+            case "com.google.android.gsf": return 1;
+            case "com.google.android.gms": return 2;
+            case "com.android.vending": return 3;
+            default: return 9;
+        }
+    }
+
+    private static String dasar(Item it) {
+        return it.pkg + "-" + it.versi.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
     // ---------- lifecycle ----------
     @Override
     protected void onCreate(Bundle b) {
@@ -159,26 +241,55 @@ public class MainActivity extends Activity {
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
         }
+        IntentFilter f = new IntentFilter(AKSI);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(penerima, f, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(penerima, f);
+
         buatUi();
         muatDaftar();
         masukAnimasi();
+        setMode(false);
     }
+
+    @Override protected void onResume() { super.onResume(); resumed = true; }
+    @Override protected void onPause() { super.onPause(); resumed = false; }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
         if (pulse != null) pulse.cancel();
+        try { unregisterReceiver(penerima); } catch (Exception ignored) { }
+    }
+
+    @Override
+    protected void onActivityResult(int rq, int rs, Intent d) {
+        super.onActivityResult(rq, rs, d);
+        if (rq == REQ_ZIP && rs == RESULT_OK && d != null && d.getData() != null) muatZip(d.getData());
     }
 
     // ---------- UI ----------
+    private TextView tab(String t, final boolean zip) {
+        TextView v = text(t, 14, C_SUB, true);
+        v.setGravity(Gravity.CENTER);
+        v.setPadding(dp(8), dp(10), dp(8), dp(10));
+        v.setOnClickListener(x -> { if (!bekerja && modeZip != zip) setMode(zip); });
+        return v;
+    }
+
+    private void gayaTab(TextView v, boolean sel) {
+        v.setBackground(sel ? shape(Color.WHITE, 20) : null);
+        v.setTextColor(sel ? C_P1 : C_SUB);
+        v.setElevation(sel ? dp(2) : 0);
+    }
+
     private void buatUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_BG);
 
         // Header gradien
-        header = new LinearLayout(this);
-        LinearLayout hd = (LinearLayout) header;
+        LinearLayout hd = new LinearLayout(this);
+        header = hd;
         hd.setOrientation(LinearLayout.VERTICAL);
         hd.setPadding(dp(22), dp(24), dp(22), dp(24));
         GradientDrawable hg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{C_P1, C_P2});
@@ -186,8 +297,8 @@ public class MainActivity extends Activity {
         hg.setCornerRadii(new float[]{0, 0, 0, 0, r, r, r, r});
         hd.setBackground(hg);
         hd.setElevation(dp(6));
-        hd.addView(text("Salin GMS ke ZIP", 26, Color.WHITE, true));
-        TextView sub = text("Cadangkan APK Google Play Services dan kawan-kawan jadi satu file ZIP", 13, 0xCCFFFFFF, false);
+        hd.addView(text("Salin & Pasang GMS", 26, Color.WHITE, true));
+        TextView sub = text("Salin APK Google Play Services ke ZIP, lalu pasang semuanya di HP lain", 13, 0xCCFFFFFF, false);
         sub.setPadding(0, dp(4), 0, dp(14));
         hd.addView(sub);
         chip = text("", 13, Color.WHITE, true);
@@ -196,20 +307,35 @@ public class MainActivity extends Activity {
         hd.addView(chip, new LinearLayout.LayoutParams(-2, -2));
         root.addView(hd, new LinearLayout.LayoutParams(-1, -2));
 
+        // Tab mode
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setBackground(shape(C_OFF, 24));
+        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
+        tabSalin = tab("Salin ke ZIP", false);
+        tabPasang = tab("Pasang dari ZIP", true);
+        tabs.addView(tabSalin, new LinearLayout.LayoutParams(0, -2, 1f));
+        tabs.addView(tabPasang, new LinearLayout.LayoutParams(0, -2, 1f));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.setMargins(dp(18), dp(16), dp(18), 0);
+        root.addView(tabs, tlp);
+
         // Baris pilihan cepat
         LinearLayout baris = new LinearLayout(this);
-        baris.setPadding(dp(14), dp(14), dp(14), dp(6));
+        baris.setPadding(dp(14), dp(12), dp(14), dp(6));
         TextView p1 = pill("Inti GMS", this::pilihInti);
         TextView p2 = pill("Semua", () -> pilihSemua(true));
         TextView p3 = pill("Kosongkan", () -> pilihSemua(false));
-        for (TextView p : new TextView[]{p1, p2, p3}) {
+        pGanti = pill("Ganti ZIP", this::pilihZip);
+        pGanti.setVisibility(View.GONE);
+        for (TextView p : new TextView[]{p1, p2, p3, pGanti}) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
             lp.setMargins(dp(4), 0, dp(4), 0);
             baris.addView(p, lp);
         }
         root.addView(baris, new LinearLayout.LayoutParams(-1, -2));
 
-        // Daftar
+        // Daftar + keadaan kosong
+        FrameLayout frame = new FrameLayout(this);
         listView = new ListView(this);
         listView.setDivider(null);
         listView.setDividerHeight(0);
@@ -218,16 +344,28 @@ public class MainActivity extends Activity {
         listView.setVerticalScrollBarEnabled(false);
         listView.setSelector(android.R.color.transparent);
         listView.setOnItemClickListener((p, v, pos, id) -> {
-            checked[pos] = !checked[pos];
+            Item it = items.get(pos);
+            if (!it.bisa) {
+                Toast.makeText(this, it.note, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            it.pilih = !it.pilih;
             final Holder h = (Holder) v.getTag();
-            terapkanCek(h, checked[pos], true);
+            terapkanCek(h, it, true);
             h.card.animate().cancel();
             h.card.animate().scaleX(0.97f).scaleY(0.97f).setDuration(80).withEndAction(() ->
                     h.card.animate().scaleX(1f).scaleY(1f).setDuration(140)
                             .setInterpolator(new OvershootInterpolator()).start()).start();
             updateCounter();
+            perbaruiTombol();
         });
-        root.addView(listView, new LinearLayout.LayoutParams(-1, 0, 1f));
+        frame.addView(listView, new FrameLayout.LayoutParams(-1, -1));
+        kosong = text("", 14, C_SUB, false);
+        kosong.setGravity(Gravity.CENTER);
+        kosong.setPadding(dp(36), dp(36), dp(36), dp(36));
+        kosong.setVisibility(View.GONE);
+        frame.addView(kosong, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1f));
 
         // Panel bawah
         LinearLayout pn = new LinearLayout(this);
@@ -254,7 +392,7 @@ public class MainActivity extends Activity {
         plp.bottomMargin = dp(10);
         pn.addView(pb, plp);
 
-        status = text("Siap menyalin. Hasil disimpan di folder Download.", 13, C_SUB, false);
+        status = text("", 13, C_SUB, false);
         status.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
         slp.bottomMargin = dp(12);
@@ -284,7 +422,7 @@ public class MainActivity extends Activity {
         LinearLayout rbtn = new LinearLayout(this);
         rbtn.setPadding(0, dp(12), 0, dp(12));
         btnShare = pill("Bagikan ZIP", this::bagikan);
-        btnOpen = pill("Buka Download", this::bukaDownload);
+        btnOpen = pill("Buka Download", this::aksiBuka);
         LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, -2, 1f);
         b1.rightMargin = dp(6);
         LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -292,6 +430,7 @@ public class MainActivity extends Activity {
         rbtn.addView(btnShare, b1);
         rbtn.addView(btnOpen, b2);
         rb.addView(rbtn);
+        ScrollLimit.batasi(rb);
         pn.addView(rb, new LinearLayout.LayoutParams(-1, -2));
 
         // Tombol utama
@@ -302,7 +441,7 @@ public class MainActivity extends Activity {
         bg.setCornerRadius(dp(28));
         btnSalin.setBackground(ripple(bg, 0x55FFFFFF, 28));
         btnSalin.setElevation(dp(6));
-        btnSalin.setOnClickListener(v -> mulaiSalin());
+        btnSalin.setOnClickListener(v -> aksiUtama());
         pn.addView(btnSalin, new LinearLayout.LayoutParams(-1, dp(56)));
 
         root.addView(pn, new LinearLayout.LayoutParams(-1, -2));
@@ -317,6 +456,11 @@ public class MainActivity extends Activity {
         pulse.start();
     }
 
+    // pembungkus kecil agar kotak hasil tidak terlalu tinggi di layar kecil
+    static class ScrollLimit {
+        static void batasi(View v) { /* ruang untuk perluasan di masa depan */ }
+    }
+
     private void masukAnimasi() {
         header.setAlpha(0f);
         header.setTranslationY(-dp(60));
@@ -327,10 +471,12 @@ public class MainActivity extends Activity {
                 .setInterpolator(new DecelerateInterpolator()).start();
     }
 
-    private void terapkanCek(Holder h, boolean on, boolean anim) {
+    private void terapkanCek(Holder h, Item it, boolean anim) {
+        boolean on = it.pilih;
         GradientDrawable g = shape(Color.WHITE, 16);
         g.setStroke(dp(2), on ? C_P1 : 0x00000000);
         h.card.setBackground(g);
+        h.card.setAlpha(it.bisa ? 1f : 0.55f);
         h.check.setBackground(shape(on ? C_P1 : C_OFF, 14));
         h.check.setText(on ? "✓" : "");
         if (anim) {
@@ -398,8 +544,13 @@ public class MainActivity extends Activity {
             h.icon.setImageDrawable(it.icon);
             h.name.setText(it.label);
             h.sub.setText(it.pkg);
-            h.meta.setText("v" + it.versi + "  •  " + fmt(it.size) + (it.apk > 1 ? "  •  " + it.apk + " APK" : ""));
-            terapkanCek(h, checked[pos], false);
+            StringBuilder m = new StringBuilder("v" + it.versi);
+            if (it.size > 0) m.append("  •  ").append(fmt(it.size));
+            if (it.apk > 1) m.append("  •  ").append(it.apk).append(" APK");
+            if (!it.note.isEmpty()) m.append("  •  ").append(it.note);
+            h.meta.setText(m.toString());
+            h.meta.setTextColor(it.bisa ? C_P1 : C_ERR);
+            terapkanCek(h, it, false);
 
             cv.animate().cancel();
             if (pos > lastAnim) {
@@ -407,7 +558,7 @@ public class MainActivity extends Activity {
                 cv.setAlpha(0f);
                 cv.setTranslationY(dp(46));
                 cv.animate().alpha(1f).translationY(0)
-                        .setStartDelay(Math.min(pos, 8) * 60L + 350)
+                        .setStartDelay(Math.min(pos, 8) * 60L + 200)
                         .setDuration(380).setInterpolator(new DecelerateInterpolator()).start();
             } else {
                 cv.setAlpha(1f);
@@ -417,7 +568,68 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------- data ----------
+    // ---------- mode ----------
+    private void setMode(boolean zip) {
+        modeZip = zip;
+        gayaTab(tabSalin, !zip);
+        gayaTab(tabPasang, zip);
+        items = zip ? zipItems : localItems;
+        adapter.lastAnim = -1;
+        adapter.notifyDataSetChanged();
+        listView.setSelection(0);
+        pGanti.setVisibility(zip && zipUri != null ? View.VISIBLE : View.GONE);
+        resultBox.setVisibility(View.GONE);
+        pb.setVisibility(View.GONE);
+        if (!zip) setStatus("Siap menyalin. Hasil disimpan di folder Download.", false);
+        else if (zipUri == null) setStatus("Pilih file ZIP hasil salinan dari HP lain.", false);
+        else setStatus(zipStatus, zipStatus.contains("Peringatan"));
+        perbaruiKosong();
+        updateCounter();
+        perbaruiTombol();
+    }
+
+    private void setStatus(String s, boolean peringatan) {
+        status.setText(s);
+        status.setTextColor(peringatan ? C_ERR : C_SUB);
+    }
+
+    private void perbaruiKosong() {
+        if (items.isEmpty()) {
+            kosong.setText(modeZip
+                    ? "Belum ada file ZIP dimuat.\nKetuk PILIH FILE ZIP di bawah untuk memilih hasil salinan GMS dari HP lain."
+                    : "Tidak ada aplikasi Google/GMS yang terpasang di HP ini.\nPindah ke tab Pasang dari ZIP untuk memasang dari file ZIP.");
+            kosong.setVisibility(View.VISIBLE);
+        } else {
+            kosong.setVisibility(View.GONE);
+        }
+    }
+
+    private int jumlahPilih() {
+        int n = 0;
+        for (Item it : items) if (it.pilih) n++;
+        return n;
+    }
+
+    private void perbaruiTombol() {
+        if (bekerja) return;
+        String t;
+        if (!modeZip) t = "SALIN & BUAT ZIP";
+        else if (zipUri == null) t = "PILIH FILE ZIP";
+        else {
+            int n = jumlahPilih();
+            t = n > 0 ? "PASANG " + n + " APLIKASI" : "PASANG";
+        }
+        btnSalin.setText(t);
+    }
+
+    private void aksiUtama() {
+        if (bekerja) return;
+        if (!modeZip) mulaiSalin();
+        else if (zipUri == null) pilihZip();
+        else mulaiPasang();
+    }
+
+    // ---------- data lokal ----------
     private void muatDaftar() {
         PackageManager pm = getPackageManager();
         for (PackageInfo pi : pm.getInstalledPackages(0)) {
@@ -426,23 +638,20 @@ public class MainActivity extends Activity {
             Item it = new Item();
             it.pkg = p;
             it.info = pi;
-            it.versi = pi.versionName == null ? String.valueOf(pi.versionCode) : pi.versionName;
+            it.versi = pi.versionName == null ? String.valueOf(kode(pi)) : pi.versionName;
             ApplicationInfo ai = pi.applicationInfo;
             try { it.label = String.valueOf(ai.loadLabel(pm)); } catch (Exception e) { it.label = p; }
             try { it.icon = ai.loadIcon(pm); } catch (Exception e) { it.icon = pm.getDefaultActivityIcon(); }
             List<File> fl = daftarApk(ai);
             it.apk = fl.size();
             for (File f : fl) it.size += f.length();
-            items.add(it);
+            it.prefix = it.apk == 1 ? dasar(it) + ".apk" : dasar(it);
+            localItems.add(it);
         }
-        Collections.sort(items, (a, c) -> a.label.compareToIgnoreCase(c.label));
-        checked = new boolean[items.size()];
+        Collections.sort(localItems, (a, c) -> a.label.compareToIgnoreCase(c.label));
         adapter = new Adapter();
         listView.setAdapter(adapter);
-        pilihInti();
-        if (items.isEmpty()) {
-            status.setText("Tidak ada aplikasi Google/GMS yang terpasang di perangkat ini.");
-        }
+        for (Item it : localItems) it.pilih = INTI.contains(it.pkg);
     }
 
     private List<File> daftarApk(ApplicationInfo ai) {
@@ -455,24 +664,28 @@ public class MainActivity extends Activity {
     }
 
     private void pilihInti() {
-        for (int i = 0; i < items.size(); i++) checked[i] = INTI.contains(items.get(i).pkg);
+        for (Item it : items) it.pilih = it.bisa && INTI.contains(it.pkg);
         adapter.notifyDataSetChanged();
         updateCounter();
+        perbaruiTombol();
     }
 
     private void pilihSemua(boolean ya) {
-        for (int i = 0; i < items.size(); i++) checked[i] = ya;
+        for (Item it : items) it.pilih = ya && it.bisa;
         adapter.notifyDataSetChanged();
         updateCounter();
+        perbaruiTombol();
     }
 
     private void updateCounter() {
-        int n = 0;
-        long bytes = 0;
-        for (int i = 0; i < items.size(); i++) {
-            if (checked[i]) { n++; bytes += items.get(i).size; }
+        if (modeZip && zipUri == null) {
+            chip.setText("Belum ada ZIP dipilih");
+        } else {
+            int n = 0;
+            long bytes = 0;
+            for (Item it : items) if (it.pilih) { n++; bytes += it.size; }
+            chip.setText(n + " dari " + items.size() + " dipilih" + (bytes > 0 ? "  •  " + fmt(bytes) : ""));
         }
-        chip.setText(n + " dari " + items.size() + " dipilih  •  " + fmt(bytes));
         chip.animate().cancel();
         chip.setScaleX(1.1f);
         chip.setScaleY(1.1f);
@@ -480,22 +693,13 @@ public class MainActivity extends Activity {
                 .setInterpolator(new OvershootInterpolator()).start();
     }
 
-    // ---------- aksi ----------
-    private void mulaiSalin() {
-        if (bekerja) return;
-        final List<Item> pilihan = new ArrayList<>();
-        for (int i = 0; i < items.size(); i++) if (checked[i]) pilihan.add(items.get(i));
-        if (pilihan.isEmpty()) {
-            ObjectAnimator.ofFloat(btnSalin, View.TRANSLATION_X, 0, -dp(12), dp(12), -dp(8), dp(8), 0)
-                    .setDuration(400).start();
-            Toast.makeText(this, "Pilih minimal satu aplikasi", Toast.LENGTH_SHORT).show();
-            return;
-        }
+    // ---------- kerja umum ----------
+    private void mulaiKerja(String teks) {
         bekerja = true;
         pulse.cancel();
         btnSalin.setScaleX(1f);
         btnSalin.setScaleY(1f);
-        btnSalin.setText("MENYALIN…");
+        btnSalin.setText(teks);
         btnSalin.setAlpha(0.7f);
         resultBox.setVisibility(View.GONE);
         pb.setProgress(0);
@@ -503,20 +707,13 @@ public class MainActivity extends Activity {
         pb.setVisibility(View.VISIBLE);
         pb.animate().alpha(1f).setDuration(250).start();
         shareUri = null;
+    }
 
-        new Thread(() -> {
-            String hasil;
-            boolean ok = true;
-            try {
-                hasil = buatZip(pilihan);
-            } catch (Exception e) {
-                ok = false;
-                hasil = "Gagal: " + e.getMessage();
-            }
-            final String pesan = hasil;
-            final boolean sukses = ok;
-            runOnUiThread(() -> selesai(sukses, pesan, pilihan.size()));
-        }).start();
+    private void akhiriKerja() {
+        bekerja = false;
+        btnSalin.setAlpha(1f);
+        perbaruiTombol();
+        pulse.start();
     }
 
     private void setProgress(final int p) {
@@ -528,31 +725,26 @@ public class MainActivity extends Activity {
     }
 
     private void tampil(final String s) {
-        runOnUiThread(() -> status.setText(s));
+        runOnUiThread(() -> setStatus(s, false));
     }
 
-    private void selesai(boolean ok, String pesan, int jumlah) {
-        bekerja = false;
-        btnSalin.setText("SALIN & BUAT ZIP");
-        btnSalin.setAlpha(1f);
-        pulse.start();
-
+    private void selesaiUi(boolean ok, String judul, String detail, boolean tbShare, boolean tbBuka, String teksBuka) {
+        akhiriKerja();
+        status.setText("");
         if (ok) {
             ObjectAnimator.ofInt(pb, "progress", pb.getProgress(), 1000).setDuration(250).start();
-            status.setText("");
             badge.setText("✓");
             badge.setBackground(shape(C_OK, 22));
-            resTitle.setText("Selesai! " + jumlah + " aplikasi disalin");
         } else {
             pb.setVisibility(View.GONE);
-            status.setText("");
             badge.setText("!");
             badge.setBackground(shape(C_ERR, 22));
-            resTitle.setText("Terjadi kesalahan");
         }
-        resPath.setText(pesan);
-        btnShare.setVisibility(ok && shareUri != null ? View.VISIBLE : View.GONE);
-        btnOpen.setVisibility(ok ? View.VISIBLE : View.GONE);
+        resTitle.setText(judul);
+        resPath.setText(detail);
+        btnShare.setVisibility(tbShare ? View.VISIBLE : View.GONE);
+        btnOpen.setText(teksBuka);
+        btnOpen.setVisibility(tbBuka ? View.VISIBLE : View.GONE);
 
         resultBox.setVisibility(View.VISIBLE);
         resultBox.setAlpha(0f);
@@ -574,15 +766,60 @@ public class MainActivity extends Activity {
         startActivity(Intent.createChooser(i, "Bagikan ZIP"));
     }
 
-    private void bukaDownload() {
-        try {
-            startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
-        } catch (Exception e) {
-            Toast.makeText(this, "Buka folder Download lewat aplikasi File", Toast.LENGTH_SHORT).show();
+    private void aksiBuka() {
+        if (modeZip) {
+            Intent i = getPackageManager().getLaunchIntentForPackage("com.android.vending");
+            if (i != null) startActivity(i);
+            else Toast.makeText(this, "Play Store belum terpasang", Toast.LENGTH_SHORT).show();
+        } else {
+            try {
+                startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+            } catch (Exception e) {
+                Toast.makeText(this, "Buka folder Download lewat aplikasi File", Toast.LENGTH_SHORT).show();
+            }
         }
     }
 
+    // ---------- SALIN KE ZIP ----------
+    private void mulaiSalin() {
+        final List<Item> pilihan = new ArrayList<>();
+        for (Item it : items) if (it.pilih) pilihan.add(it);
+        if (pilihan.isEmpty()) {
+            goyang();
+            Toast.makeText(this, "Pilih minimal satu aplikasi", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        mulaiKerja("MENYALIN…");
+        new Thread(() -> {
+            String hasil;
+            boolean ok = true;
+            try {
+                hasil = buatZip(pilihan);
+            } catch (Exception e) {
+                ok = false;
+                hasil = "Gagal: " + e.getMessage();
+            }
+            final String pesan = hasil;
+            final boolean sukses = ok;
+            runOnUiThread(() -> selesaiUi(sukses,
+                    sukses ? "Selesai! " + pilihan.size() + " aplikasi disalin" : "Terjadi kesalahan",
+                    pesan, sukses && shareUri != null, sukses, "Buka Download"));
+        }).start();
+    }
+
+    private void goyang() {
+        ObjectAnimator.ofFloat(btnSalin, View.TRANSLATION_X, 0, -dp(12), dp(12), -dp(8), dp(8), 0)
+                .setDuration(400).start();
+    }
+
     private String buatZip(List<Item> pilihan) throws Exception {
+        // urutan: GSF, GMS, Play Store dulu agar pemasangan berurutan benar
+        List<Item> urut = new ArrayList<>(pilihan);
+        Collections.sort(urut, (a, c) -> {
+            int d = prio(a.pkg) - prio(c.pkg);
+            return d != 0 ? d : a.label.compareToIgnoreCase(c.label);
+        });
+
         String nama = "GMS_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".zip";
         OutputStream out;
         String lokasi;
@@ -606,28 +843,50 @@ public class MainActivity extends Activity {
         }
 
         long total = 0;
-        for (Item it : pilihan) total += it.size;
+        for (Item it : urut) total += it.size;
         if (total < 1) total = 1;
         long selesai = 0;
         int lastP = -1;
 
+        // daftar.txt (dibaca saat memasang) harus jadi entri PERTAMA
+        StringBuilder d = new StringBuilder("SALINGMS1\n");
+        StringBuilder abi = new StringBuilder();
+        for (String a : Build.SUPPORTED_ABIS) {
+            if (abi.length() > 0) abi.append(',');
+            abi.append(a);
+        }
+        d.append("META|").append(abi).append('|').append(Build.VERSION.SDK_INT).append('\n');
+        for (Item it : urut) {
+            d.append(it.prefix).append('|')
+                    .append(it.pkg).append('|')
+                    .append(it.label.replace('|', '/').replace('\n', ' ')).append('|')
+                    .append(it.versi.replace('|', '/')).append('|')
+                    .append(kode(it.info)).append('|')
+                    .append(it.apk).append('|')
+                    .append(it.size).append('|')
+                    .append(minSdkOf(it.info.applicationInfo)).append('\n');
+        }
+
         StringBuilder info = new StringBuilder();
         info.append("Perangkat: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         info.append("Android: ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
-        info.append("ABI: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append("\n\n");
+        info.append("ABI: ").append(abi).append("\n\n");
 
         int no = 0;
         try (ZipOutputStream zip = new ZipOutputStream(out)) {
             zip.setLevel(1); // APK sudah terkompres
-            for (Item it : pilihan) {
+            zip.putNextEntry(new ZipEntry("daftar.txt"));
+            zip.write(d.toString().getBytes("UTF-8"));
+            zip.closeEntry();
+
+            for (Item it : urut) {
                 no++;
-                tampil("Menyalin " + no + " dari " + pilihan.size() + ": " + it.label);
-                String dasar = it.pkg + "-" + it.versi.replaceAll("[^A-Za-z0-9._-]", "_");
+                tampil("Menyalin " + no + " dari " + urut.size() + ": " + it.label);
                 List<File> files = daftarApk(it.info.applicationInfo);
                 for (int i = 0; i < files.size(); i++) {
                     File f = files.get(i);
-                    String entri = files.size() == 1 ? dasar + ".apk"
-                            : dasar + "/" + (i == 0 ? "base.apk" : f.getName());
+                    String entri = files.size() == 1 ? it.prefix
+                            : it.prefix + "/" + (i == 0 ? "base.apk" : f.getName());
                     zip.putNextEntry(new ZipEntry(entri));
                     try (InputStream in = new FileInputStream(f)) {
                         byte[] buf = new byte[65536];
@@ -649,5 +908,286 @@ public class MainActivity extends Activity {
             zip.closeEntry();
         }
         return lokasi;
+    }
+
+    // ---------- PASANG DARI ZIP ----------
+    private void pilihZip() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        startActivityForResult(i, REQ_ZIP);
+    }
+
+    private void muatZip(final Uri uri) {
+        setStatus("Membaca ZIP…", false);
+        new Thread(() -> {
+            final List<Item> hasil = new ArrayList<>();
+            String peringatan = "";
+            String err = null;
+            try {
+                byte[] daftar = null;
+                try (ZipInputStream z = new ZipInputStream(
+                        new BufferedInputStream(getContentResolver().openInputStream(uri), 65536))) {
+                    ZipEntry e = z.getNextEntry();
+                    if (e != null && "daftar.txt".equals(e.getName())) {
+                        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                        byte[] b = new byte[8192];
+                        int n;
+                        while ((n = z.read(b)) > 0) bo.write(b, 0, n);
+                        daftar = bo.toByteArray();
+                    }
+                }
+                peringatan = daftar != null
+                        ? parseDaftar(new String(daftar, "UTF-8"), hasil)
+                        : scanZip(uri, hasil);
+            } catch (Exception ex) {
+                err = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            }
+            final String fe = err, fp = peringatan;
+            runOnUiThread(() -> {
+                if (fe != null) { setStatus("Gagal membaca ZIP: " + fe, true); return; }
+                if (hasil.isEmpty()) { setStatus("Tidak ada file APK di dalam ZIP ini.", true); return; }
+                zipUri = uri;
+                zipItems.clear();
+                zipItems.addAll(hasil);
+                zipStatus = "ZIP dimuat: " + hasil.size() + " aplikasi." + (fp.isEmpty() ? "" : "\n" + fp);
+                setMode(true);
+            });
+        }).start();
+    }
+
+    private void tandai(Item it) {
+        PackageManager pm = getPackageManager();
+        try {
+            PackageInfo ip = pm.getPackageInfo(it.pkg, 0);
+            boolean sama = it.versiKode > 0 ? kode(ip) >= it.versiKode
+                    : (ip.versionName != null && ip.versionName.equals(it.versi));
+            if (sama) {
+                it.note = "Sudah terpasang";
+                it.pilih = false;
+            } else {
+                it.note = "Akan diperbarui (sekarang v" + ip.versionName + ")";
+                it.pilih = true;
+            }
+            try { it.icon = pm.getApplicationIcon(it.pkg); } catch (Exception e) { it.icon = pm.getDefaultActivityIcon(); }
+        } catch (PackageManager.NameNotFoundException e) {
+            it.note = "Baru";
+            it.pilih = true;
+            it.icon = pm.getDefaultActivityIcon();
+        }
+        if (it.minSdk > Build.VERSION.SDK_INT) {
+            it.note = "Butuh Android API " + it.minSdk + " (HP ini API " + Build.VERSION.SDK_INT + ")";
+            it.pilih = false;
+            it.bisa = false;
+        }
+    }
+
+    private String parseDaftar(String txt, List<Item> out) {
+        String warn = "";
+        for (String ln : txt.split("\n")) {
+            ln = ln.trim();
+            if (ln.isEmpty() || ln.equals("SALINGMS1")) continue;
+            if (ln.startsWith("META|")) {
+                String[] m = ln.split("\\|", -1);
+                if (m.length >= 2) {
+                    String first = m[1].split(",")[0];
+                    boolean cocok = first.isEmpty();
+                    for (String a : Build.SUPPORTED_ABIS) if (a.equals(first)) cocok = true;
+                    if (!cocok) {
+                        warn = "Peringatan: ZIP berasal dari HP ber-ABI " + first + ", HP ini mendukung "
+                                + Arrays.toString(Build.SUPPORTED_ABIS)
+                                + ". Aplikasi dengan kode native bisa gagal dipasang atau tidak jalan.";
+                    }
+                }
+                continue;
+            }
+            String[] f = ln.split("\\|", -1);
+            if (f.length < 8) continue;
+            Item it = new Item();
+            it.prefix = f[0];
+            it.pkg = f[1];
+            it.label = f[2];
+            it.versi = f[3];
+            try { it.versiKode = Long.parseLong(f[4]); } catch (Exception ignored) { }
+            try { it.apk = Integer.parseInt(f[5]); } catch (Exception ignored) { }
+            try { it.size = Long.parseLong(f[6]); } catch (Exception ignored) { }
+            try { it.minSdk = Integer.parseInt(f[7]); } catch (Exception ignored) { }
+            tandai(it);
+            out.add(it);
+        }
+        return warn;
+    }
+
+    private String scanZip(Uri uri, List<Item> out) throws Exception {
+        Map<String, Item> m = new LinkedHashMap<>();
+        try (ZipInputStream z = new ZipInputStream(
+                new BufferedInputStream(getContentResolver().openInputStream(uri), 65536))) {
+            ZipEntry e;
+            while ((e = z.getNextEntry()) != null) {
+                String nm = e.getName();
+                if (e.isDirectory() || !nm.endsWith(".apk")) continue;
+                String key = grup(nm);
+                Item it = m.get(key);
+                if (it == null) {
+                    it = new Item();
+                    it.prefix = key;
+                    String base = key.endsWith(".apk") ? key.substring(0, key.length() - 4) : key;
+                    int d = base.indexOf('-');
+                    it.pkg = d > 0 ? base.substring(0, d) : base;
+                    it.label = it.pkg;
+                    it.versi = d > 0 ? base.substring(d + 1) : "?";
+                    m.put(key, it);
+                }
+                it.apk++;
+            }
+        }
+        for (Item it : m.values()) {
+            tandai(it);
+            out.add(it);
+        }
+        return "ZIP ini tidak punya daftar.txt (bukan buatan aplikasi ini), jadi dibaca dari nama file.";
+    }
+
+    private void mulaiPasang() {
+        final Set<String> kunci = new HashSet<>();
+        final Map<String, Item> peta = new LinkedHashMap<>();
+        for (Item it : zipItems) {
+            peta.put(it.prefix, it);
+            if (it.pilih && it.bisa) kunci.add(it.prefix);
+        }
+        if (kunci.isEmpty()) {
+            goyang();
+            Toast.makeText(this, "Pilih minimal satu aplikasi", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "Izinkan aplikasi ini memasang aplikasi, lalu kembali dan ketuk PASANG lagi",
+                    Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        mulaiKerja("MEMASANG…");
+        final int total = kunci.size();
+        new Thread(() -> pasangDariZip(kunci, peta, total)).start();
+    }
+
+    private static String arti(int st, String msg) {
+        switch (st) {
+            case PackageInstaller.STATUS_FAILURE_ABORTED: return "dibatalkan";
+            case PackageInstaller.STATUS_FAILURE_BLOCKED: return "diblokir sistem/HP";
+            case PackageInstaller.STATUS_FAILURE_CONFLICT: return "bentrok (tanda tangan beda atau versi lebih lama dari yang terpasang)";
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE: return "tidak cocok dengan HP ini (arsitektur CPU atau versi Android)";
+            case PackageInstaller.STATUS_FAILURE_INVALID: return "APK tidak valid atau split tidak lengkap";
+            case PackageInstaller.STATUS_FAILURE_STORAGE: return "ruang penyimpanan kurang";
+            default: return msg == null ? "gagal (kode " + st + ")" : msg;
+        }
+    }
+
+    private void pasangDariZip(Set<String> pilihKey, Map<String, Item> peta, int total) {
+        int berhasil = 0, gagal = 0, no = 0;
+        StringBuilder log = new StringBuilder();
+        String fatal = null;
+        PackageInstaller pin = getPackageManager().getPackageInstaller();
+        byte[] buf = new byte[65536];
+
+        try (ZipInputStream z = new ZipInputStream(
+                new BufferedInputStream(getContentResolver().openInputStream(zipUri), 65536))) {
+            ZipEntry e = z.getNextEntry();
+            while (e != null) {
+                String nm = e.getName();
+                if (e.isDirectory() || !nm.endsWith(".apk")) { e = z.getNextEntry(); continue; }
+                String key = grup(nm);
+
+                if (!pilihKey.contains(key)) {
+                    do { e = z.getNextEntry(); } while (anggota(e, key));
+                    continue;
+                }
+
+                Item it = peta.get(key);
+                String label = it != null ? it.label : key;
+                no++;
+                tampil("Memasang " + no + " dari " + total + ": " + label
+                        + "\nKonfirmasi dialog pemasangan yang muncul");
+
+                PackageInstaller.Session s = null;
+                boolean maju = false;
+                try {
+                    PackageInstaller.SessionParams sp =
+                            new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                    if (it != null && it.versiKode > 0) sp.setAppPackageName(it.pkg);
+                    int id = pin.createSession(sp);
+                    s = pin.openSession(id);
+                    int idx = 0;
+                    do {
+                        OutputStream os = s.openWrite("apk" + (idx++) + ".apk", 0, -1);
+                        try {
+                            int n;
+                            while ((n = z.read(buf)) > 0) os.write(buf, 0, n);
+                            s.fsync(os);
+                        } finally {
+                            os.close();
+                        }
+                        e = z.getNextEntry();
+                    } while (anggota(e, key));
+                    maju = true;
+
+                    // tunggu layar kembali aktif agar dialog konfirmasi bisa tampil
+                    long t0 = SystemClock.uptimeMillis();
+                    while (!resumed && SystemClock.uptimeMillis() - t0 < 20000) Thread.sleep(200);
+
+                    latch = new CountDownLatch(1);
+                    statusAkhir = -999;
+                    pesanAkhir = null;
+                    PendingIntent pend = PendingIntent.getBroadcast(this, id,
+                            new Intent(AKSI).setPackage(getPackageName()),
+                            PendingIntent.FLAG_UPDATE_CURRENT
+                                    | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0));
+                    s.commit(pend.getIntentSender());
+                    s.close();
+                    s = null;
+
+                    boolean datang = latch.await(10, TimeUnit.MINUTES);
+                    if (datang && statusAkhir == PackageInstaller.STATUS_SUCCESS) {
+                        berhasil++;
+                    } else {
+                        gagal++;
+                        log.append("• ").append(label).append(": ")
+                                .append(datang ? arti(statusAkhir, pesanAkhir) : "tidak ada respon").append('\n');
+                    }
+                } catch (Exception ex) {
+                    gagal++;
+                    log.append("• ").append(label).append(": ")
+                            .append(ex.getMessage() == null ? ex.toString() : ex.getMessage()).append('\n');
+                    if (s != null) { try { s.abandon(); } catch (Exception ignored) { } }
+                    if (!maju) {
+                        try {
+                            do { e = z.getNextEntry(); } while (anggota(e, key));
+                        } catch (Exception x2) { e = null; }
+                    }
+                }
+                setProgress(no * 1000 / total);
+            }
+        } catch (Exception ex) {
+            fatal = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+        }
+
+        final boolean ok = fatal == null && gagal == 0 && berhasil > 0;
+        final StringBuilder judul = new StringBuilder();
+        final StringBuilder detail = new StringBuilder();
+        if (fatal != null) {
+            judul.append("Terjadi kesalahan");
+            detail.append(fatal).append('\n');
+        } else {
+            judul.append("Selesai: ").append(berhasil).append(" berhasil");
+            if (gagal > 0) judul.append(", ").append(gagal).append(" gagal");
+        }
+        detail.append(log);
+        if (berhasil > 0) detail.append("Buka Play Store setelah semua terpasang. Mulai ulang HP bila perlu.");
+        if (gagal > 0) detail.append("\nGagal \"tidak cocok\" biasanya karena CPU atau versi Android HP ini beda dengan HP asal.");
+        final boolean bukaTombol = berhasil > 0;
+        runOnUiThread(() -> selesaiUi(ok, judul.toString(), detail.toString().trim(), false, bukaTombol, "Buka Play Store"));
     }
 }
